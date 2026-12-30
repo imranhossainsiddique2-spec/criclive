@@ -1,0 +1,26 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.criclive.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.criclive.app'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'com.github.pedroSG94.RootEncoder:library:2.8.2'
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+}

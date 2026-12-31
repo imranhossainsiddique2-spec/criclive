@@ -5,7 +5,10 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -24,19 +27,26 @@ import android.widget.Toast;
 import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
 import com.pedro.common.ConnectChecker;
-import com.pedro.encoder.input.gl.render.filters.object.ViewSurfaceFilterRender;
+import com.pedro.encoder.input.gl.render.filters.object.ImageFilterRender;
 import com.pedro.library.rtmp.RtmpCamera2;
 import com.pedro.library.view.OpenGlView;
 
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.Locale;
 
 public class MainActivity extends Activity implements ConnectChecker, SurfaceHolder.Callback {
     private OpenGlView gl;
     private RtmpCamera2 cam;
     private TextView status;
+    private TextView scoreLabel;
     private Button btnMain;
     private SharedPreferences sp;
-    private ViewSurfaceFilterRender overlay;
+    private ImageFilterRender barFilter;
     private final Handler h = new Handler(Looper.getMainLooper());
 
     private boolean surfaceReady = false;
@@ -45,6 +55,12 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
     private String platformKey = "";
     private String platformLabel = "";
     private long liveStart = 0;
+
+    private volatile boolean polling = false;
+    private volatile String stateUrl = "";
+    private volatile boolean portrait = false;
+    private volatile boolean scoreOk = false;
+    private String lastJson = "";
 
     private final Runnable tick = new Runnable() {
         @Override
@@ -65,11 +81,20 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
                 | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
 
         sp = getSharedPreferences("criclive", MODE_PRIVATE);
-        OverlayView.url = sp.getString("score_url", "");
+        applyScoreUrl(sp.getString("score_url", ""));
+        platformKey = sp.getString("platform", "");
+        if (!platformKey.isEmpty() && !sp.getString(platformKey + "_key", "").isEmpty()) {
+            ready = true;
+            platformLabel = labelOf(platformKey);
+        }
+        portrait = getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
 
         gl = findViewById(R.id.preview);
         status = findViewById(R.id.status);
+        scoreLabel = findViewById(R.id.score);
         btnMain = findViewById(R.id.btnMain);
+        btnMain.setText(ready ? "Go Live" : "Ready");
+        scoreLabel.setText(stateUrl.isEmpty() ? "Scoreboard: not set" : "Scoreboard: connecting\u2026");
         cam = new RtmpCamera2(gl, this);
         gl.getHolder().addCallback(this);
 
@@ -78,7 +103,7 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
         findViewById(R.id.btnFlip).setOnClickListener(v -> {
             try {
                 cam.switchCamera();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 toast("Cannot switch camera");
             }
         });
@@ -86,6 +111,10 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
         if (!hasPerms() && Build.VERSION.SDK_INT >= 23) {
             requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, 7);
         }
+    }
+
+    private static String labelOf(String key) {
+        return "youtube".equals(key) ? "YouTube" : "facebook".equals(key) ? "Facebook" : "RTMP";
     }
 
     private boolean hasPerms() {
@@ -109,32 +138,58 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
         Toast.makeText(this, s, Toast.LENGTH_LONG).show();
     }
 
-    // ---- camera + overlay ----
+    // ---- camera (portrait and landscape) ----
 
-    private void startCamera() {
-        if (!surfaceReady || !hasPerms() || cam.isOnPreview()) return;
-        if (!cam.prepareVideo(1280, 720, 2500 * 1000)) {
-            say("This phone cannot encode 1280x720 video");
-            return;
+    private void safeStop() {
+        try {
+            if (cam.isOnPreview()) cam.stopPreview();
+        } catch (Throwable t) {
+            // ignore
         }
-        cam.startPreview();
-        filterSet = false;
-        h.postDelayed(this::attachOverlay, 900);
-        say(ready ? "Ready for " + platformLabel + ". Tap Go Live" : "Camera ready");
     }
 
-    private void attachOverlay() {
-        if (filterSet || !cam.isOnPreview()) return;
+    private void startCamera() {
         try {
-            overlay = new ViewSurfaceFilterRender();
-            overlay.setScale(100f, 100f);
-            overlay.setPosition(0f, 0f);
-            overlay.setView(R.layout.overlay_view);
+            if (!surfaceReady || !hasPerms() || cam.isOnPreview()) return;
+            portrait = getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
+            if (!cam.prepareVideo(1280, 720, 2500 * 1000)) {
+                say("This phone cannot encode 1280x720 video");
+                return;
+            }
+            cam.startPreview();
+            filterSet = false;
+            lastJson = "";
+            h.postDelayed(this::attachBar, 900);
+            say(ready ? "Ready for " + platformLabel + ". Tap Go Live" : "Camera ready");
+        } catch (Throwable t) {
+            say("Camera error: " + t.getMessage());
+        }
+    }
+
+    private void attachBar() {
+        try {
+            if (filterSet || !cam.isOnPreview()) return;
+            barFilter = new ImageFilterRender();
+            barFilter.setScale(100f, 100f);
+            barFilter.setPosition(0f, 0f);
+            barFilter.setImage(ScoreBar.render(null, portrait ? 720 : 1280, portrait ? 1280 : 720));
             cam.getGlInterface().clearFilters();
-            cam.getGlInterface().setFilter(overlay);
+            cam.getGlInterface().setFilter(barFilter);
             filterSet = true;
-        } catch (Exception e) {
+            startPoller();
+        } catch (Throwable e) {
             say("Scoreboard overlay error: " + e.getMessage());
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration cfg) {
+        super.onConfigurationChanged(cfg);
+        portrait = cfg.orientation == Configuration.ORIENTATION_PORTRAIT;
+        if (!cam.isStreaming()) {
+            safeStop();
+            filterSet = false;
+            h.postDelayed(this::startCamera, 600);
         }
     }
 
@@ -151,9 +206,89 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
-        if (cam.isStreaming()) stopLive();
-        if (cam.isOnPreview()) cam.stopPreview();
+        try {
+            if (cam.isStreaming()) stopLive();
+        } catch (Throwable t) {
+            // ignore
+        }
+        safeStop();
         filterSet = false;
+    }
+
+    // ---- live scoreboard (polled from the scorer phone over the hotspot) ----
+
+    private void applyScoreUrl(String u) {
+        u = u == null ? "" : u.trim();
+        stateUrl = u.isEmpty() ? "" : (u.contains("/overlay") ? u.replace("/overlay", "/state") : u);
+        lastJson = "";
+    }
+
+    private static String http(String u) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+        c.setConnectTimeout(2500);
+        c.setReadTimeout(2500);
+        BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        String l;
+        while ((l = r.readLine()) != null) sb.append(l);
+        r.close();
+        return sb.toString();
+    }
+
+    private void startPoller() {
+        if (polling) return;
+        polling = true;
+        new Thread(() -> {
+            while (polling) {
+                try {
+                    String u = stateUrl;
+                    if (u.isEmpty()) {
+                        setLabel("Scoreboard: not set");
+                    } else {
+                        String json;
+                        try {
+                            json = http(u);
+                        } catch (Exception e) {
+                            json = null;
+                        }
+                        if (json == null) {
+                            if (scoreOk || lastJson.isEmpty() || !"X".equals(lastJson)) {
+                                pushBitmap(null);
+                                lastJson = "X";
+                            }
+                            scoreOk = false;
+                            setLabel("Scoreboard: cannot reach the scorer phone");
+                        } else {
+                            scoreOk = true;
+                            setLabel("Scoreboard: connected");
+                            if (!json.equals(lastJson)) {
+                                lastJson = json;
+                                pushBitmap(new JSONObject(json));
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    // keep polling
+                }
+                try {
+                    Thread.sleep(700);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+        }).start();
+    }
+
+    private void pushBitmap(JSONObject s) {
+        ImageFilterRender f = barFilter;
+        if (f == null) return;
+        boolean p = portrait;
+        Bitmap b = ScoreBar.render(s, p ? 720 : 1280, p ? 1280 : 720);
+        f.setImage(b);
+    }
+
+    private void setLabel(final String t) {
+        runOnUiThread(() -> scoreLabel.setText(t));
     }
 
     // ---- Ready / Go Live flow ----
@@ -175,7 +310,7 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
 
     private void askKey(int i) {
         final String key = i == 0 ? "youtube" : i == 1 ? "facebook" : "custom";
-        final String label = i == 0 ? "YouTube" : i == 1 ? "Facebook" : "RTMP";
+        final String label = labelOf(key);
         String defBase = i == 0 ? "rtmp://a.rtmp.youtube.com/live2"
                 : i == 1 ? "rtmps://live-api-s.facebook.com:443/rtmp/" : "";
 
@@ -204,7 +339,8 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
                         toast("Enter the stream URL and the stream key");
                         return;
                     }
-                    sp.edit().putString(key + "_url", u).putString(key + "_key", k).apply();
+                    sp.edit().putString(key + "_url", u).putString(key + "_key", k)
+                            .putString("platform", key).apply();
                     platformKey = key;
                     platformLabel = label;
                     ready = true;
@@ -232,6 +368,8 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
             toast("Microphone problem");
             return;
         }
+        // keep the phone in the shape (portrait or landscape) it is held in for the whole live
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
         String url = base.endsWith("/") ? base + key : base + "/" + key;
         btnMain.setEnabled(false);
         say("Connecting to " + platformLabel + "\u2026");
@@ -240,7 +378,12 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
 
     private void stopLive() {
         h.removeCallbacks(tick);
-        if (cam.isStreaming()) cam.stopStream();
+        try {
+            if (cam.isStreaming()) cam.stopStream();
+        } catch (Throwable t) {
+            // ignore
+        }
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR);
         btnMain.setEnabled(true);
         btnMain.setText(ready ? "Go Live" : "Ready");
         btnMain.setBackgroundResource(R.drawable.pill_white);
@@ -261,7 +404,7 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
         box.addView(e);
         new AlertDialog.Builder(this)
                 .setTitle("Scoreboard link")
-                .setMessage("Connect this phone to the scorer phone's hotspot, then scan the QR code shown in Cric Mart (Live \u2192 Overlay link).")
+                .setMessage("Connect this phone to the scorer phone's hotspot, then scan the QR code shown in Cric Mart (Live \u2192 Score link), or type the address.")
                 .setView(box)
                 .setPositiveButton("Save", (d, w) -> setScore(e.getText().toString()))
                 .setNeutralButton("Scan QR", (d, w) -> scanQr())
@@ -270,13 +413,14 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
     }
 
     private void setScore(String t) {
-        t = t.trim();
+        t = t == null ? "" : t.trim();
         if (!t.isEmpty() && !t.startsWith("http")) {
             t = t.contains(":") ? "http://" + t + "/overlay" : "http://" + t + ":8765/overlay";
         }
         sp.edit().putString("score_url", t).apply();
-        OverlayView.setUrl(t);
+        applyScoreUrl(t);
         say(t.isEmpty() ? "Scoreboard link removed" : "Scoreboard link saved");
+        setLabel(t.isEmpty() ? "Scoreboard: not set" : "Scoreboard: connecting\u2026");
     }
 
     private void scanQr() {
@@ -284,21 +428,32 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
             toast("Stop the live first");
             return;
         }
-        if (cam.isOnPreview()) cam.stopPreview();
+        safeStop();
         filterSet = false;
-        new IntentIntegrator(this)
-                .setOrientationLocked(false)
-                .setBeepEnabled(false)
-                .setPrompt("Scan the QR code on the scorer phone")
-                .initiateScan();
+        h.postDelayed(() -> {
+            try {
+                new IntentIntegrator(MainActivity.this)
+                        .setOrientationLocked(false)
+                        .setBeepEnabled(false)
+                        .setPrompt("Scan the QR code on the scorer phone")
+                        .initiateScan();
+            } catch (Throwable t) {
+                toast("Cannot open the QR scanner. Type the address instead.");
+                startCamera();
+            }
+        }, 600);
     }
 
     @Override
     protected void onActivityResult(int rc, int res, Intent d) {
-        IntentResult r = IntentIntegrator.parseActivityResult(rc, res, d);
-        if (r != null && r.getContents() != null) setScore(r.getContents());
+        try {
+            IntentResult r = IntentIntegrator.parseActivityResult(rc, res, d);
+            if (r != null && r.getContents() != null) setScore(r.getContents());
+        } catch (Throwable t) {
+            // ignore
+        }
         super.onActivityResult(rc, res, d);
-        h.postDelayed(this::startCamera, 600);
+        h.postDelayed(this::startCamera, 700);
     }
 
     // ---- ConnectChecker (called from background threads) ----
@@ -349,9 +504,14 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
 
     @Override
     protected void onDestroy() {
+        polling = false;
         h.removeCallbacksAndMessages(null);
-        if (cam.isStreaming()) cam.stopStream();
-        if (cam.isOnPreview()) cam.stopPreview();
+        try {
+            if (cam.isStreaming()) cam.stopStream();
+        } catch (Throwable t) {
+            // ignore
+        }
+        safeStop();
         super.onDestroy();
     }
 }

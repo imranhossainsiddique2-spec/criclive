@@ -55,6 +55,22 @@
             android:textColor="#FFFFFF" />
     </LinearLayout>
 
+    <TextView
+        android:id="@+id/score"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_marginLeft="14dp"
+        android:layout_marginTop="66dp"
+        android:background="@drawable/pill_dark"
+        android:paddingLeft="12dp"
+        android:paddingTop="4dp"
+        android:paddingRight="12dp"
+        android:paddingBottom="4dp"
+        android:text="Scoreboard: not set"
+        android:textColor="#FFFFFF"
+        android:textSize="12sp" />
+
     <Button
         android:id="@+id/btnMain"
         android:layout_width="150dp"

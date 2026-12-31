@@ -7,7 +7,16 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.app.Dialog;
 import android.content.res.Configuration;
+import android.net.Uri;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.ArrayAdapter;
+import android.widget.Spinner;
+import org.json.JSONArray;
 import android.graphics.Bitmap;
 import android.os.Build;
 import android.os.Bundle;
@@ -83,7 +92,7 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
         sp = getSharedPreferences("criclive", MODE_PRIVATE);
         applyScoreUrl(sp.getString("score_url", ""));
         platformKey = sp.getString("platform", "");
-        if (!platformKey.isEmpty() && !sp.getString(platformKey + "_key", "").isEmpty()) {
+        if (!platformKey.isEmpty() && !"facebook".equals(platformKey) && !sp.getString(platformKey + "_key", "").isEmpty()) {
             ready = true;
             platformLabel = labelOf(platformKey);
         }
@@ -305,7 +314,10 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
 
     private void showPlatforms() {
         String[] o = {"YouTube", "Facebook", "Other (RTMP)"};
-        new AlertDialog.Builder(this).setTitle("Go live on").setItems(o, (d, i) -> askKey(i)).show();
+        new AlertDialog.Builder(this).setTitle("Go live on").setItems(o, (d, i) -> {
+            if (i == 1) startFacebook();
+            else askKey(i);
+        }).show();
     }
 
     private void askKey(int i) {
@@ -352,6 +364,10 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
     }
 
     private void goLive() {
+        if ("facebook".equals(platformKey)) {
+            goLiveFacebook();
+            return;
+        }
         String base = sp.getString(platformKey + "_url", "").trim();
         String key = sp.getString(platformKey + "_key", "").trim();
         if (base.isEmpty() || key.isEmpty()) {
@@ -378,6 +394,18 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
 
     private void stopLive() {
         h.removeCallbacks(tick);
+        if (!fbLiveId.isEmpty()) {
+            final String lid = fbLiveId;
+            final String tok = fbTargetToken;
+            fbLiveId = "";
+            new Thread(() -> {
+                try {
+                    req("POST", "https://graph.facebook.com/" + FB_V + "/" + lid, "end_live_video=true&access_token=" + enc(tok));
+                } catch (Exception e) {
+                    // ignore
+                }
+            }).start();
+        }
         try {
             if (cam.isStreaming()) cam.stopStream();
         } catch (Throwable t) {
@@ -389,6 +417,269 @@ public class MainActivity extends Activity implements ConnectChecker, SurfaceHol
         btnMain.setBackgroundResource(R.drawable.pill_white);
         btnMain.setTextColor(0xFF000000);
         say(ready ? "Stopped. Ready for " + platformLabel : "Camera ready");
+    }
+
+    // ---- Facebook login, profile / page picker and live ----
+
+    private static final String FB_V = "v26.0";
+    private static final String FB_REDIRECT = "https://www.facebook.com/connect/login_success.html";
+    private static final String FB_SCOPE = "public_profile,pages_show_list,pages_read_engagement,pages_manage_posts,publish_video";
+
+    private String fbUserToken = "";
+    private String fbUserId = "";
+    private String fbUserName = "";
+    private String fbTargetId = "";
+    private String fbTargetName = "";
+    private String fbTargetToken = "";
+    private boolean fbTargetIsProfile = false;
+    private String fbPrivacy = "EVERYONE";
+    private String fbTitle = "Live cricket match";
+    private String fbLiveId = "";
+
+    private static String enc(String v) {
+        try {
+            return java.net.URLEncoder.encode(v, "UTF-8");
+        } catch (Exception e) {
+            return v;
+        }
+    }
+
+    private static String req(String method, String u, String body) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+        c.setRequestMethod(method);
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(20000);
+        if (body != null) {
+            c.setDoOutput(true);
+            byte[] bb = body.getBytes("UTF-8");
+            c.setFixedLengthStreamingMode(bb.length);
+            c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+            c.getOutputStream().write(bb);
+        }
+        int code = c.getResponseCode();
+        java.io.InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        if (in == null) throw new Exception("HTTP " + code);
+        BufferedReader r = new BufferedReader(new InputStreamReader(in, "UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        String l;
+        while ((l = r.readLine()) != null) sb.append(l);
+        r.close();
+        return sb.toString();
+    }
+
+    private static void failIfError(JSONObject o) throws Exception {
+        if (o.has("error")) throw new Exception(o.getJSONObject("error").optString("message", "Facebook error"));
+    }
+
+    private void startFacebook() {
+        String appId = sp.getString("fb_app_id", "");
+        if (appId.isEmpty()) askAppId();
+        else fbLogin(appId);
+    }
+
+    private void askAppId() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(40, 20, 40, 0);
+        final EditText e = new EditText(this);
+        e.setHint("Facebook App ID (numbers)");
+        e.setSingleLine(true);
+        e.setInputType(InputType.TYPE_CLASS_NUMBER);
+        box.addView(e);
+        new AlertDialog.Builder(this)
+                .setTitle("Facebook app")
+                .setMessage("Paste the App ID from developers.facebook.com. This is a one-time setup.")
+                .setView(box)
+                .setPositiveButton("Continue", (d, w) -> {
+                    String id = e.getText().toString().trim();
+                    if (id.isEmpty()) {
+                        toast("Enter the App ID");
+                        return;
+                    }
+                    sp.edit().putString("fb_app_id", id).apply();
+                    fbLogin(id);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void fbLogin(String appId) {
+        final Dialog dlg = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
+        WebView web = new WebView(this);
+        WebSettings ws = web.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        web.setWebViewClient(new WebViewClient() {
+            private boolean done = false;
+
+            private boolean check(String url) {
+                if (done || url == null || !url.startsWith(FB_REDIRECT)) return false;
+                done = true;
+                dlg.dismiss();
+                handleFbResult(url);
+                return true;
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                return check(r.getUrl().toString());
+            }
+
+            @Override
+            public void onPageStarted(WebView v, String url, Bitmap f) {
+                check(url);
+            }
+        });
+        dlg.setContentView(web);
+        dlg.show();
+        web.loadUrl("https://www.facebook.com/" + FB_V + "/dialog/oauth?client_id=" + enc(appId)
+                + "&redirect_uri=" + enc(FB_REDIRECT) + "&response_type=token&scope=" + enc(FB_SCOPE)
+                + "&display=touch");
+    }
+
+    private void handleFbResult(String url) {
+        String frag = url.contains("#") ? url.substring(url.indexOf('#') + 1) : "";
+        Uri f = Uri.parse("http://x/?" + frag);
+        String token = f.getQueryParameter("access_token");
+        if (token == null || token.isEmpty()) {
+            Uri q = Uri.parse(url);
+            String why = q.getQueryParameter("error_description");
+            if (why == null) why = f.getQueryParameter("error_description");
+            toast("Facebook login did not finish" + (why == null ? "" : ": " + why));
+            return;
+        }
+        fbUserToken = token;
+        say("Loading your Facebook profile and pages\u2026");
+        new Thread(() -> {
+            try {
+                JSONObject me = new JSONObject(req("GET", "https://graph.facebook.com/" + FB_V
+                        + "/me?fields=id,name&access_token=" + enc(fbUserToken), null));
+                failIfError(me);
+                fbUserId = me.getString("id");
+                fbUserName = me.optString("name", "");
+                JSONObject pg = new JSONObject(req("GET", "https://graph.facebook.com/" + FB_V
+                        + "/me/accounts?fields=id,name,access_token,followers_count&limit=100&access_token="
+                        + enc(fbUserToken), null));
+                final JSONArray pages = pg.has("data") ? pg.getJSONArray("data") : new JSONArray();
+                final String pageErr = pg.has("error") ? pg.getJSONObject("error").optString("message", "") : "";
+                runOnUiThread(() -> {
+                    if (!pageErr.isEmpty()) toast("Pages could not be loaded: " + pageErr);
+                    showTargets(pages);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("Facebook: " + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void showTargets(final JSONArray pages) {
+        String[] items = new String[pages.length() + 1];
+        items[0] = "\uD83D\uDC64  Your profile \u00b7 " + fbUserName;
+        for (int i = 0; i < pages.length(); i++) {
+            JSONObject p = pages.optJSONObject(i);
+            long fol = p == null ? 0 : p.optLong("followers_count", 0);
+            items[i + 1] = "\uD83D\uDCC4  Page \u00b7 " + (p == null ? "" : p.optString("name"))
+                    + (fol > 0 ? " \u00b7 " + fol + " followers" : "");
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Where do you want to go live?")
+                .setItems(items, (d, i) -> confirmTarget(i, pages))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void confirmTarget(int i, JSONArray pages) {
+        final boolean profile = i == 0;
+        String id = fbUserId, name = fbUserName, token = fbUserToken;
+        if (!profile) {
+            JSONObject p = pages.optJSONObject(i - 1);
+            if (p == null) return;
+            id = p.optString("id");
+            name = p.optString("name");
+            token = p.optString("access_token");
+        }
+        final String fid = id, fname = name, ftoken = token;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(40, 20, 40, 0);
+        TextView info = new TextView(this);
+        info.setTextSize(15);
+        info.setText((profile ? "Profile: " : "Page: ") + name + "\nPosting as: " + fbUserName
+                + "\nWho can watch: " + (profile ? "choose below" : "Public (Page)"));
+        box.addView(info);
+        final EditText title = new EditText(this);
+        title.setHint("Live title");
+        title.setSingleLine(true);
+        title.setText(fbTitle);
+        box.addView(title);
+        final Spinner sp2 = new Spinner(this);
+        if (profile) {
+            sp2.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                    new String[]{"Public", "Friends", "Only me"}));
+            box.addView(sp2);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Live on " + (profile ? "your profile" : "this Page"))
+                .setView(box)
+                .setPositiveButton("Select", (d, w) -> {
+                    fbTargetId = fid;
+                    fbTargetName = fname;
+                    fbTargetToken = ftoken;
+                    fbTargetIsProfile = profile;
+                    String t = title.getText().toString().trim();
+                    fbTitle = t.isEmpty() ? "Live cricket match" : t;
+                    int pos = profile ? sp2.getSelectedItemPosition() : 0;
+                    fbPrivacy = pos == 1 ? "ALL_FRIENDS" : pos == 2 ? "SELF" : "EVERYONE";
+                    platformKey = "facebook";
+                    platformLabel = "Facebook \u00b7 " + fname;
+                    ready = true;
+                    btnMain.setText("Go Live");
+                    say("Ready: " + platformLabel + (profile ? " (profile)" : " (Page)") + ". Tap Go Live");
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void goLiveFacebook() {
+        if (fbTargetId.isEmpty()) {
+            ready = false;
+            startFacebook();
+            return;
+        }
+        if (!cam.isOnPreview()) startCamera();
+        if (!cam.isOnPreview()) {
+            toast("Camera is not ready");
+            return;
+        }
+        if (!cam.prepareAudio()) {
+            toast("Microphone problem");
+            return;
+        }
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
+        btnMain.setEnabled(false);
+        say("Creating the Facebook live\u2026");
+        new Thread(() -> {
+            try {
+                String body = "status=LIVE_NOW&title=" + enc(fbTitle) + "&access_token=" + enc(fbTargetToken);
+                if (fbTargetIsProfile) body += "&privacy=" + enc("{\"value\":\"" + fbPrivacy + "\"}");
+                JSONObject o = new JSONObject(req("POST", "https://graph.facebook.com/" + FB_V + "/"
+                        + fbTargetId + "/live_videos", body));
+                failIfError(o);
+                fbLiveId = o.getString("id");
+                final String url = o.optString("secure_stream_url", o.optString("stream_url", ""));
+                if (url.isEmpty()) throw new Exception("Facebook did not return a stream address");
+                runOnUiThread(() -> {
+                    say("Connecting to " + platformLabel + "\u2026");
+                    cam.startStream(url);
+                });
+            } catch (final Exception e) {
+                runOnUiThread(() -> {
+                    stopLive();
+                    toast("Facebook: " + e.getMessage());
+                });
+            }
+        }).start();
     }
 
     // ---- scoreboard link ----
